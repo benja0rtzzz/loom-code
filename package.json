@@ -1,0 +1,21 @@
+{
+  "name": "loom-code",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "loom-code": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@marcbachmann/cel-js": "^8.0.0",
+    "re2js": "^2.10.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
