@@ -10,6 +10,8 @@ export interface OutboxRecord {
   type: "tool_call"
   at: string
   tool: string
+  /** The run's lease: how a client files the call under its run. */
+  lease_id?: string
   [field: string]: unknown
 }
 

@@ -33,6 +33,8 @@ export interface LoomPluginOptions extends Partial<GovernorOptions> {
   holdIdle?: boolean
   /** Called with each outbox line after it is written (the event log, --log). Never affects the run. */
   onRecord?: (record: OutboxRecord) => void
+  /** A note for the event log only (never shipped): why the run's own bookkeeping decided something. */
+  onNote?: (note: Record<string, unknown>) => void
   wrapSpawn?: (command: string[], workspace: string, opts?: { runDir?: string; extraWritable?: string[] }) => string[]
 }
 
@@ -83,7 +85,7 @@ export function createLoomRuntime(opts: LoomPluginOptions): LoomRuntime {
   let tracker: ChildTracker | null = null
 
   const record = (key: string, tool: string, extra: Record<string, unknown>) => {
-    const line: OutboxRecord = { key, type: "tool_call", at: new Date().toISOString(), tool, ...extra }
+    const line: OutboxRecord = { key, type: "tool_call", at: new Date().toISOString(), tool, lease_id: ir.lease.id, ...extra }
     outbox.append(line)
     try {
       opts.onRecord?.(line)
@@ -107,6 +109,11 @@ export function createLoomRuntime(opts: LoomPluginOptions): LoomRuntime {
         get: (sessionID) => ctx.session.get({ sessionID }),
         interrupt: (sessionID) => ctx.session.interrupt({ sessionID, resume: false }),
         ttlUnitMs: opts.ttlUnitMs,
+        onDrop: (childID, why) => {
+          try {
+            opts.onNote?.({ type: "child_dropped", session: childID, why })
+          } catch {}
+        },
         onTtl: (childID, alias, ttl) => {
           record(`${childID}:ttl`, SPAWN_TOOL, { input: { agent: alias, sessionID: childID }, outcome: { status: "cancelled", reason: `child ttl ${ttl}s elapsed` } })
         },
@@ -261,7 +268,7 @@ export function createLoomRuntime(opts: LoomPluginOptions): LoomRuntime {
       // child. A dead lease needs no check: it refuses the child's model calls and escalation, so the child ends.
       if (opts.holdIdle !== false) {
         await ctx.session.hook("experimental.idle", async (e) => {
-          while (await tracker!.anyLive(e.sessionID)) await new Promise((r) => setTimeout(r, opts.idlePollMs ?? 25))
+          while (governor.held() > 0 || (await tracker!.anyLive(e.sessionID))) await new Promise((r) => setTimeout(r, opts.idlePollMs ?? 25))
         })
       }
 
@@ -288,7 +295,7 @@ export function createLoomRuntime(opts: LoomPluginOptions): LoomRuntime {
       }
     },
   }
-  return { plugin, governor, outbox, shipper, modelCalls: () => calls, liveChildren: async (id) => (await tracker?.anyLive(id)) ?? false, tmpDir }
+  return { plugin, governor, outbox, shipper, modelCalls: () => calls, liveChildren: async (id) => governor.held() > 0 || ((await tracker?.anyLive(id)) ?? false), tmpDir }
 }
 
 export function shellQuote(s: string): string {

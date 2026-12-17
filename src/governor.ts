@@ -5,7 +5,6 @@ import type { IR } from "./ir"
 import type { LoomClient } from "./loom-client"
 import { verdict, type Call, type Verdict } from "./verdict"
 
-const RANK: Record<Verdict["verdict"], number> = { auto: 0, parent: 1, human: 2, deny: 3 }
 
 export interface Decision {
   run: boolean
@@ -36,6 +35,7 @@ export class Governor {
   private readonly pending = new Map<string, (r: Release) => void>()
   private stream: ReturnType<LoomClient["stream"]> | null = null
   private started: Promise<void> | null = null
+  private holding = 0
   private readonly o: Required<GovernorOptions>
 
   constructor(
@@ -64,6 +64,11 @@ export class Governor {
       await this.readLease()
     })()
     return this.started
+  }
+
+  /** Calls parked in Loom's release door (posting, or waiting): while any is, the run is not finished, whoever asked. */
+  held(): number {
+    return this.holding
   }
 
   close(): void {
@@ -102,13 +107,14 @@ export class Governor {
     await Promise.all([...this.pending].map(([id, settle]) => this.reading(id, settle)))
   }
 
-  private async reading(id: string, settle: (r: Release) => void): Promise<void> {
+  private async reading(id: string, settle: (r: Release) => void, wait = this.o.backoffMs): Promise<void> {
     try {
       const r = await this.loom.escalationStatus(id)
       if (r.status !== "pending") settle(r.status)
       else if (r.lease === "revoked" || r.lease === "expired") settle(r.lease)
     } catch {
-      // The deadline, or the next reconnect's catch-up, settles it.
+      // Loom may be mid-restart: read again with backoff while the call still waits; the deadline settles it otherwise.
+      if (this.pending.get(id) === settle) setTimeout(() => void this.reading(id, settle, Math.min(wait * 2, this.o.maxBackoffMs)), wait)
     }
   }
 
@@ -145,32 +151,37 @@ export class Governor {
     return this.escalate(v, tool, input, agent, key)
   }
 
-  // A declared child's calls are judged by the parent's rules and by the child's own table (Loom puts the
-  // parent's first in it, children.py), the stricter verdict standing; ties keep the parent's.
   private judge(call: Call): Verdict {
-    const now = this.o.now()
-    const epoch = this.lease!.epoch
-    const parent = verdict(this.ir, call, now, epoch)
-    const child = Object.hasOwn(this.ir.children.agents, call.agent.name) ? this.ir.children.agents[call.agent.name] : undefined
-    if (!child) return parent
-    const own = verdict({ ...this.ir, tools: child.tools }, call, now, epoch)
-    return RANK[own.verdict] > RANK[parent.verdict] ? own : parent
+    return verdict(this.ir, call, this.o.now(), this.lease!.epoch)
   }
 
   private async escalate(v: Verdict, tool: string, input: Record<string, unknown>, agent: { name: string; depth: number }, key: string): Promise<Decision> {
-    let id: string
+    // Loom may be down (restarting) when the call needs release: retry the POST with backoff within the budget instead of denying
+    // at once (ADR 0016). The key makes a repeated POST idempotent.
+    this.holding++
     try {
-      id = await this.loom.escalate({
-        lease_id: this.ir.lease.id,
-        tool,
-        input,
-        agent,
-        verdict: v.verdict as "parent" | "human",
-        reason: v.reason,
-        key,
-      })
-    } catch {
-      return { run: false, verdict: v, released: "unreachable" }
+      return await this.escalating(v, tool, input, agent, key)
+    } finally {
+      this.holding--
+    }
+  }
+
+  private async escalating(v: Verdict, tool: string, input: Record<string, unknown>, agent: { name: string; depth: number }, key: string): Promise<Decision> {
+    const started = this.o.now().getTime()
+    const lease0 = Date.parse(this.lease?.expiresAt ?? "")
+    const deadline = started + Math.min(this.o.escalationTimeoutMs, Number.isNaN(lease0) ? Infinity : Math.max(0, lease0 - started))
+    const body = { lease_id: this.ir.lease.id, tool, input, agent, verdict: v.verdict as "parent" | "human", reason: v.reason, key }
+    let id: string | undefined
+    let waited = 0 // counted, not clocked: an injected clock cannot make this loop spin
+    for (let wait = this.o.backoffMs; id === undefined; wait = Math.min(wait * 2, this.o.maxBackoffMs)) {
+      try {
+        id = await this.loom.escalate(body)
+      } catch (error) {
+        // A refusal (HTTP 4xx) will not change by waiting.
+        if (/HTTP 4\d\d/.test(error instanceof Error ? error.message : "") || waited + wait >= deadline - started) return { run: false, verdict: v, released: "unreachable" }
+        await new Promise((r) => setTimeout(r, wait))
+        waited += wait
+      }
     }
     // Registered before the one status read, so a release landing between the two is not lost.
     let settle!: (r: Release) => void
@@ -179,7 +190,7 @@ export class Governor {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const expiry = Date.parse(this.lease?.expiresAt ?? "")
-      const budget = Math.min(this.o.escalationTimeoutMs, Number.isNaN(expiry) ? Infinity : Math.max(0, expiry - this.o.now().getTime()))
+      const budget = Math.max(0, deadline - started - waited)
       const timedOut = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), budget)))
       void this.reading(id, settle)
       const r = await Promise.race([released, timedOut])

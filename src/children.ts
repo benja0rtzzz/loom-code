@@ -50,12 +50,20 @@ export interface TrackerDeps {
   ttlUnitMs?: number
   onTtl?(childID: string, alias: string, ttlSeconds: number): void
   setTimeout?: typeof setTimeout
+  /** Test seam. */
+  now?: () => number
+  /** Says why a child was dropped from the live set (the event log, so a run that ended early can be explained). */
+  onDrop?(childID: string, why: string): void
 }
+
+/** How long a child that cannot be read counts as still running before it counts as gone. */
+export const UNREADABLE_MS = 30_000
 
 /** Live spawns per parent session (max_children) and per-child ttl timers. */
 export class ChildTracker {
   private live = new Map<string, Set<string>>() // parent -> child session ids and in-flight spawn tokens
   private timers = new Set<ReturnType<typeof setTimeout>>()
+  private unreadable = new Map<string, number>() // child id -> when reads began failing
 
   constructor(private readonly ir: IR, private readonly deps: TrackerDeps) {}
 
@@ -65,17 +73,32 @@ export class ChildTracker {
     this.live.set(parent, set)
     for (const id of [...set]) {
       if (id.startsWith("call:")) continue
-      let alive = true
-      try {
-        alive = isLive(await this.deps.get(id))
-      } catch {
-        alive = false // a child that cannot be read is gone
-      }
-      if (!alive) set.delete(id)
+      if (!(await this.running(id))) set.delete(id)
     }
     if (set.size >= this.ir.children.max_children) return false
     set.add(`call:${token}`)
     return true
+  }
+
+  /**
+   * Whether a child is running. A failed read is not "gone": a read that fails for a moment (the database busy, the
+   * host mid-swap) once ended a run under a working child. Only reads that keep failing past UNREADABLE_MS drop it.
+   */
+  private async running(id: string): Promise<boolean> {
+    try {
+      const alive = isLive(await this.deps.get(id))
+      this.unreadable.delete(id)
+      if (!alive) this.deps.onDrop?.(id, "idle")
+      return alive
+    } catch (error) {
+      const now = (this.deps.now ?? Date.now)()
+      const since = this.unreadable.get(id) ?? now
+      this.unreadable.set(id, since)
+      if (now - since < UNREADABLE_MS) return true
+      this.unreadable.delete(id)
+      this.deps.onDrop?.(id, `unreadable: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
   }
 
   release(parent: string, token: string): void {
@@ -106,13 +129,7 @@ export class ChildTracker {
     for (const id of [...set]) {
       if (id.startsWith("call:")) return true // a spawn in flight
       if (await this.anyLive(id)) return true // a grandchild runs even when its parent child is between turns
-      let alive = true
-      try {
-        alive = isLive(await this.deps.get(id))
-      } catch {
-        alive = false
-      }
-      if (alive) return true
+      if (await this.running(id)) return true
       set.delete(id)
     }
     return false

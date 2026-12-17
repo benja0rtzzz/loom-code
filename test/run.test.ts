@@ -275,6 +275,60 @@ test("a child waiting on an escalation keeps the run alive until it is released,
   }
 }, 60_000)
 
+test("a child blocked on a held call survives Loom going down and back, a viewer opened on the live run, and the release made after", async () => {
+  const isChild = (b: any) => JSON.stringify(b.messages).includes("You are a subagent spawned")
+  const seen = (b: any, s: string) => JSON.stringify(b.messages).includes(s)
+  const { model, opts } = await setup(
+    (b) => {
+      if (isChild(b)) {
+        if (seen(b, "edited")) return { text: "child-final-text" }
+        return { tool: "edit", input: { path: "a.txt", oldString: "hello", newString: "edited" } }
+      }
+      if (seen(b, "child-final-text")) return { text: "parent done" }
+      if (seen(b, "working in the background")) return { text: "the subagent is working on it" }
+      return { tool: "subagent", input: { agent: "worker", description: "edit", prompt: "edit a.txt" } }
+    },
+    { children: { max_depth: 1, max_children: 1, agents: { worker: { ...worker, tools: { edit: [{ when: "true", then: "human", reason: "edits need release" }] } } } } },
+  )
+  loom.escalationStatus = "pending"
+  let viewerOut = ""
+  let viewerExit: number | "serving" = "serving"
+  let isUp = false
+  const done = runTask({ ...opts, watch: 0, plugin: { ...opts.plugin, escalationTimeoutMs: 30_000, idlePollMs: 25 } })
+  try {
+    const until = async (f: () => boolean) => {
+      for (let i = 0; i < 400 && !f(); i++) await Bun.sleep(25)
+      expect(f()).toBe(true)
+    }
+    await until(() => loom.escalations.size > 0) // the child's edit is parked
+    loom.down()
+    // The app finds a run it lost track of and opens a viewer on its dir (a process of its own, as the app's pool does):
+    // that must not resume the run's held turns, so it refuses the live run.
+    const viewer = Bun.spawn(["bun", join(import.meta.dir, "../src/cli.ts"), "view", opts.runDir], { stdout: "pipe", stderr: "ignore" })
+    const exited = await Promise.race([viewer.exited, Bun.sleep(15_000).then(() => "serving" as const)])
+    viewerOut = await new Response(viewer.stdout).text().catch(() => "")
+    if (exited === "serving") viewer.kill()
+    viewerExit = exited
+    await Bun.sleep(1500) // past the root's idle settle: a run that wrongly ended would be over by now
+    expect(await Promise.race([done.then(() => "ended", () => "ended"), Bun.sleep(100).then(() => "running")])).toBe("running")
+    loom.up()
+    isUp = true
+    await until(() => loom.connected() > 0)
+    await Bun.sleep(200)
+    loom.release([...loom.escalations.keys()][0]!, "approved")
+    const r = await done
+    expect(r.message).toBe("parent done")
+    expect(readFileSync(join(opts.workspace, "a.txt"), "utf8")).toContain("edited")
+    expect(viewerExit).toBe(1)
+    expect(viewerOut).toContain("live run")
+  } finally {
+    if (!isUp) loom.up()
+    loom.escalations.clear()
+    loom.escalationStatus = "pending"
+    model.stop()
+  }
+}, 60_000)
+
 // A governed run edits the workspace and stages nothing: the user's real index stays theirs.
 function committedRepo(linked: boolean): string {
   const git = (cwd: string, ...a: string[]) => Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { stdout: "pipe", stderr: "pipe" })

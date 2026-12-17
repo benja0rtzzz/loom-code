@@ -27,36 +27,48 @@ export class FakeLoom {
   private reading(): "live" | "revoked" | "expired" | "unknown" {
     return this.leaseReading !== "live" ? this.leaseReading : this.lease.revoked ? "revoked" : "live"
   }
-  private server = Bun.serve<undefined>({
-    port: 0,
-    fetch: (req, server) => {
-      const url = new URL(req.url)
-      if (url.pathname === "/stream") {
-        this.requests.push({ method: "WS", path: "/stream", body: null, auth: null })
-        if (this.streamDown) return new Response("down", { status: 503 })
-        const offered = (req.headers.get("sec-websocket-protocol") ?? "").split(",").map((x) => x.trim())
-        this.streamProtocols.push(offered)
-        if (server.upgrade(req, { headers: { "sec-websocket-protocol": "loom.bearer" } })) return undefined
-        return new Response("upgrade required", { status: 426 })
-      }
-      return this.handle(req)
-    },
-    websocket: {
-      open: (ws) => {
-        if (this.streamRefuse) return ws.close(1008, "token")
-        this.sockets.add(ws)
-        this.streamOpened++
+  private serve(port: number) {
+    return Bun.serve<undefined>({
+      port,
+      fetch: (req, server) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/stream") {
+          this.requests.push({ method: "WS", path: "/stream", body: null, auth: null })
+          if (this.streamDown) return new Response("down", { status: 503 })
+          const offered = (req.headers.get("sec-websocket-protocol") ?? "").split(",").map((x) => x.trim())
+          this.streamProtocols.push(offered)
+          if (server.upgrade(req, { headers: { "sec-websocket-protocol": "loom.bearer" } })) return undefined
+          return new Response("upgrade required", { status: 426 })
+        }
+        return this.handle(req)
       },
-      close: (ws) => void this.sockets.delete(ws),
-      message: () => {},
-    },
-  })
+      websocket: {
+        open: (ws) => {
+          if (this.streamRefuse) return ws.close(1008, "token")
+          this.sockets.add(ws)
+          this.streamOpened++
+        },
+        close: (ws) => void this.sockets.delete(ws),
+        message: () => {},
+      },
+    })
+  }
+  private server = this.serve(0)
+  private boundPort = this.server.port!
 
   get url(): string {
     return `http://127.0.0.1:${this.server.port}`
   }
   stop(): void {
     this.server.stop(true)
+  }
+  /** An outage: the server goes away (sockets cut) and its state stays; `up()` brings it back on the same port. */
+  down(): void {
+    this.sockets.clear()
+    this.server.stop(true)
+  }
+  up(): void {
+    this.server = this.serve(this.boundPort)
   }
   /** Sends one stream event to every connected client. */
   push(kind: string, data: Record<string, unknown>): void {

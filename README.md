@@ -101,3 +101,21 @@ bunx tsc --noEmit
 
 `LOOM_REPO=<loom checkout>` makes the tests also check the vendored corpus against Loom's.
 `OPENCODE_FORK=<fork checkout>` (default `../opencode`) makes them check the fork is at `FORK_PIN`.
+
+## The Loom Code app
+
+A project is a repo root and its main bundle: bundles live in `<root>/loom/` (committed), Loom's data and secrets in `<root>/.loom/` (ignored); one Loom runs per project with cwd = the root. Add one from OpenCode's Add server menu ("Add Loom project…"); the list is saved across launches. A missing model key shows on the project with the command that stores it.
+
+`loom-code app [<bundle.yaml> --workspace <git worktree>] [--loom <loom checkout>]` (no bundle: the saved projects) builds `dist/gui-experimental.cjs`
+when stale (`bun run build:gui`, the fork's own `gui()` vite plugin) and starts the fork's desktop app
+(`packages/desktop`, `bun run dev`) with this package listed as a plugin of the desktop's own server
+(`OPENCODE_CONFIG_CONTENT`, merged over the person's config, never written). The package exposes only
+`./gui-experimental`: no server entry reaches the desktop's server.
+
+- `gui/main.ts` (Electron main) starts `python -m loom.api` for the bundle in its own process group (a free port, never
+  8000, `LOOM_CODE_WATCH=1`, `loom-code` on PATH), issues its own human token, follows `WS /stream`, and serves state and
+  actions to the windows over the `loom-code` Ipc (`gui/contract.ts`). Loom's store is created without a model cycle.
+- A run's `watch.txt` and `task.txt` (written by `loom-code run` in its run dir) become a `Server` of OpenCode's own
+  session view, so a run opens in the app's chat with its composer steering and interrupting it.
+- `gui/renderer.tsx`, `gui/chat.tsx`, `gui/settings.tsx`: every task is a chat (a server per run; held calls, status and a header mark in the chat), `/task`, and a Loom page in Settings.
+- Environment: `LOOM_CODE_BUNDLE`, `LOOM_CODE_WORKSPACE`, `LOOM_REPO`, `LOOM_CODE_STATE` (default `~/.loom-code`: log and PATH dir).

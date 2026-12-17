@@ -114,8 +114,12 @@ export function verdict(ir: VerdictIR, call: Call, now: string | Date, currentEp
 
   let fired: Verdict | null = spawnFloor(ir, call)
   // Own keys only: a tool named `constructor` or `__proto__` has no rules, it does not reach Object.prototype.
-  const table = ir.tools && Object.hasOwn(ir.tools, call.tool) ? ir.tools[call.tool]! : []
-  for (const rule of table) {
+  // A declared child's calls are judged by the parent's rules and by its own table: the stricter verdict stands,
+  // and a tie keeps the parent's, since its rules come first.
+  const agents = ir.children?.agents
+  const child = agents && Object.hasOwn(agents, call.agent.name) ? agents[call.agent.name] : undefined
+  const rulesOf = (tools: VerdictIR["tools"]) => (tools && Object.hasOwn(tools, call.tool) ? tools[call.tool]! : [])
+  for (const rule of [...rulesOf(ir.tools), ...rulesOf(child?.tools)]) {
     let candidate: Verdict
     try {
       if (!Object.hasOwn(SEVERITY, rule.then)) throw new Error(`then ${JSON.stringify(rule.then)} is not a verdict`)

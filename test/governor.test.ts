@@ -222,3 +222,39 @@ test("close 1008 mid-run releases a parked escalation as a denial", async () => 
   ;(g as unknown as { stream: { o: { onUnauthorized: () => void } } }).stream.o.onUnauthorized()
   expect(await parked).toMatchObject({ run: false, verdict: { reason: "lease revoked" } })
 })
+
+// ADR 0016: a run outlives its Loom; a restarted Loom answers on the same URL.
+test("a held call released while Loom was down is honoured once it is back", async () => {
+  const g = gov({}, { escalationTimeoutMs: 3000 })
+  await g.decide("shell", { command: "ls" }, agent, "warm")
+  const parked = g.decide("shell", { command: "git push" }, agent, "s:down")
+  await until(() => loom.escalations.has("prop-s:down"))
+  loom.down()
+  loom.escalationStatus = "approved" // released while nobody could hear it
+  await Bun.sleep(150)
+  loom.up()
+  expect(await parked).toMatchObject({ run: true, released: "approved" })
+})
+
+test("an escalation posted while Loom is down is retried until it answers, not denied", async () => {
+  const g = gov({}, { escalationTimeoutMs: 3000 })
+  await g.decide("shell", { command: "ls" }, agent, "warm")
+  loom.down()
+  const parked = g.decide("shell", { command: "git push" }, agent, "s:post")
+  await Bun.sleep(150)
+  loom.escalationStatus = "approved"
+  loom.up()
+  expect(await parked).toMatchObject({ run: true, released: "approved" })
+  expect(loom.escalations.has("prop-s:post")).toBe(true)
+})
+
+test("an escalation that never reaches Loom within the budget still refuses", async () => {
+  const g = gov({}, { escalationTimeoutMs: 200 })
+  await g.decide("shell", { command: "ls" }, agent, "warm")
+  loom.down()
+  try {
+    expect(await g.decide("shell", { command: "git push" }, agent, "s:never")).toMatchObject({ run: false, released: "unreachable" })
+  } finally {
+    loom.up()
+  }
+})

@@ -388,6 +388,20 @@ test("children: the parent's idle waits for a live child, and does not let a lea
   await cleanup()
 })
 
+test("a call parked in Loom's release door keeps the run alive whatever the child bookkeeping says, until it is released", async () => {
+  const { rt, hooks, cleanup } = await boot(makeIR(loom.url, { tools: rules }), { escalationTimeoutMs: 20_000 })
+  expect(await rt.liveChildren("ses1")).toBe(false)
+  loom.escalations.clear()
+  const parked = hooks["tool.execute.before"]!(call("shell", { command: "git push" }, "h1"))
+  for (let i = 0; i < 200 && loom.escalations.size === 0; i++) await Bun.sleep(10)
+  expect(await rt.liveChildren("ses1")).toBe(true) // no child is known to the tracker here: the held call alone says so
+  loom.release([...loom.escalations.keys()][0]!, "approved")
+  await parked
+  expect(await rt.liveChildren("ses1")).toBe(false)
+  loom.escalations.clear()
+  await cleanup()
+})
+
 // ---- review findings ----
 test("shell env: the Loom token, provider keys and *_TOKEN/*_SECRET/*_API_KEY variables never reach the sandboxed shell", async () => {
   const { hooks, cleanup } = await boot()

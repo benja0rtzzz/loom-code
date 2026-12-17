@@ -2,7 +2,7 @@
 // completion, report. Never commits: the workspace is Loom's, and what to keep is Loom's decision.
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { loadForkWithHost, type ForkHost } from "./fork"
+import { loadForkWithHost, type ForkCreateOptions, type ForkHost } from "./fork"
 import { loadIR, type IR } from "./ir"
 import { isLive } from "./children"
 import { createLoomRuntime, type LoomRuntime, usageOf, type LoomPluginOptions, type Usage } from "./plugin"
@@ -55,16 +55,61 @@ export function assertGitWorktree(workspace: string): string {
   return real
 }
 
-/** The embedded OpenCode config: the caller's, plus the fork's nesting cap set from children.max_depth (README: how children map). */
+/**
+ * The fork's local-provider plugins (packages/core/src/plugin/provider/{lmstudio,ollama,vllm}.ts) poll a fixed
+ * loopback port each. `enabled_providers` does not stop them: it becomes a `provider.use` policy that only filters
+ * the providers listed afterwards, and discovery still runs. A provider with a base URL that is not a URL has no
+ * endpoint, so its plugin never probes (local.ts `configured`, `syncPolling`): that is the switch used here.
+ */
+export const LOCAL_DISCOVERY_PROVIDERS = ["lmstudio", "ollama", "vllm"] as const
+
+type Providers = Record<string, { settings?: Record<string, unknown> } | undefined>
+
+/** `providers` with every local-discovery provider but `keep` given a base URL that is no URL: its plugin never probes. */
+export function blankLocalProviders(base: Providers | undefined, keep?: string): Providers {
+  const providers: Providers = { ...base }
+  for (const local of LOCAL_DISCOVERY_PROVIDERS) {
+    if (local !== keep) providers[local] = { ...providers[local], settings: { ...providers[local]?.settings, baseURL: "" } }
+  }
+  return providers
+}
+
+/** Loom is a tenant: OpenCode keeps its state under the run dir, never the user's home. Sets XDG_* and returns the state dir. */
+export function useRunState(runDir: string): string {
+  const state = join(runDir, "opencode")
+  for (const [k, sub] of [["XDG_DATA_HOME", "data"], ["XDG_CACHE_HOME", "cache"], ["XDG_STATE_HOME", "state"], ["XDG_CONFIG_HOME", "config"]] as const) {
+    process.env[k] = join(state, sub)
+  }
+  mkdirSync(join(state, "config"), { recursive: true })
+  return state
+}
+
+/** The host options a run and its viewer share: the run's database, no workspace config, no Claude files, no file watcher. */
+export function hostOptions(state: string, config: Record<string, unknown>): Omit<ForkCreateOptions, "plugins"> {
+  return {
+    database: { path: join(state, "opencode.db") },
+    // Neither the workspace's own opencode config nor Claude's files steer a governed run.
+    config: { directory: join(state, "config"), project: false, claude: false, content: JSON.stringify(config) },
+    instructions: { claude: false },
+    fs: { filewatcher: false },
+  }
+}
+
+/**
+ * The embedded OpenCode config: the caller's, plus the fork's nesting cap set from children.max_depth (README: how
+ * children map). A governed run loads only its declared provider and probes no port for another (ADR 0016: Loom is a
+ * tenant; the run touches only what its IR names).
+ */
 export function forkConfig(ir: IR, extra: Record<string, unknown> = {}, modelKey?: string): Record<string, unknown> {
   const experimental = (extra.experimental ?? {}) as Record<string, unknown>
-  const out: Record<string, unknown> = { ...extra, experimental: { ...experimental, subagent_depth: ir.children.max_depth } }
+  const id = ir.inference.provider
+  const out: Record<string, unknown> = { ...extra, enabled_providers: [id], experimental: { ...experimental, subagent_depth: ir.children.max_depth } }
+  const providers = blankLocalProviders(extra.providers as Providers | undefined, id)
   if (modelKey) {
     // The run's model key from Loom (LOOM_MODEL_KEY) is the IR provider's apiKey setting (fork: config providers.<id>.settings.apiKey).
-    const providers = (extra.providers ?? {}) as Record<string, { settings?: Record<string, unknown> } | undefined>
-    const id = ir.inference.provider
-    out.providers = { ...providers, [id]: { ...providers[id], settings: { ...providers[id]?.settings, apiKey: modelKey } } }
+    providers[id] = { ...providers[id], settings: { ...providers[id]?.settings, apiKey: modelKey } }
   }
+  out.providers = providers
   return out
 }
 
@@ -99,6 +144,8 @@ export async function runTask(o: RunOptions): Promise<RunResult> {
   const workspace = assertGitWorktree(o.workspace)
   const runDir = resolve(o.runDir)
   mkdirSync(runDir, { recursive: true })
+  // The task this run was given, for a client that lists the runs (the Loom Code app matches a live run to its task by it).
+  writeFileSync(join(runDir, "task.txt"), o.task)
   const ir = await loadIR(o.irPath)
   // Loom's model key goes into the provider config and out of every environment before OpenCode or a shell starts.
   const env = o.env ?? process.env
@@ -106,15 +153,10 @@ export async function runTask(o: RunOptions): Promise<RunResult> {
   delete env.LOOM_MODEL_KEY
   delete process.env.LOOM_MODEL_KEY
   if (!ir.inference.model) throw new RunError("the IR names no inference.model")
-  // Loom is a tenant: OpenCode keeps its state under the run dir, never the user's home.
-  const state = join(runDir, "opencode")
-  for (const [k, sub] of [["XDG_DATA_HOME", "data"], ["XDG_CACHE_HOME", "cache"], ["XDG_STATE_HOME", "state"], ["XDG_CONFIG_HOME", "config"]] as const) {
-    process.env[k] = join(state, sub)
-  }
-  mkdirSync(join(state, "config"), { recursive: true })
+  const state = useRunState(runDir)
 
   const log = new EventLog(o.logPath ? resolve(o.logPath) : join(runDir, "events.jsonl"))
-  const runtime = createLoomRuntime({ ...o.plugin, ir, workspace, runDir, env, onRecord: (r) => log.record(r) })
+  const runtime = createLoomRuntime({ ...o.plugin, ir, workspace, runDir, env, onRecord: (r) => log.record(r), onNote: (n) => log.note(n) })
   const fork = await loadForkWithHost()
   let host: ForkHost | null = null
   let watch: WatchServer | null = null
@@ -122,15 +164,7 @@ export async function runTask(o: RunOptions): Promise<RunResult> {
   let followed: Promise<void> = Promise.resolve()
   let sessionID: string | null = o.session ?? null
   try {
-    const created = await fork.PromiseSdk.createWithHost({
-      ...(o.forkOptions as object),
-      plugins: [runtime.plugin],
-      database: { path: join(state, "opencode.db") },
-      // Neither the workspace's own opencode config nor Claude's files steer a governed run.
-      config: { directory: join(state, "config"), project: false, claude: false, content: JSON.stringify(forkConfig(ir, o.forkConfig, modelKey)) },
-      instructions: { claude: false },
-      fs: { filewatcher: false },
-    })
+    const created = await fork.PromiseSdk.createWithHost({ ...(o.forkOptions as object), ...hostOptions(state, forkConfig(ir, o.forkConfig, modelKey)), plugins: [runtime.plugin] })
     host = created.sdk
     followed = log.follow(host.events!.subscribe({ signal: following.signal }))
     const model = { id: ir.inference.model, providerID: ir.inference.provider }

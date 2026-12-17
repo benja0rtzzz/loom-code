@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 // `loom-code run`: see README.md. One JSON line on stdout, exit 0 on success and 1 on failure.
 import { parseArgs } from "node:util"
+import { runApp } from "./launcher"
 import { RunError, runTask, type RunOptions } from "./run"
+import { viewRun } from "./view"
 
 /** `--watch` takes an optional port, which parseArgs cannot: `--watch` alone becomes `--watch=0` (ephemeral). */
 export function normalizeWatch(argv: string[], env: Record<string, string | undefined> = process.env): string[] {
@@ -23,8 +25,16 @@ export async function main(argv: string[], extra: Partial<RunOptions> = {}): Pro
     const { positionals, values } = parseArgs({
       args: normalizeWatch(argv),
       allowPositionals: true,
-      options: { ir: { type: "string" }, task: { type: "string" }, workspace: { type: "string" }, "run-dir": { type: "string" }, session: { type: "string" }, watch: { type: "string" }, log: { type: "string" } },
+      options: { loom: { type: "string" }, ir: { type: "string" }, task: { type: "string" }, workspace: { type: "string" }, "run-dir": { type: "string" }, session: { type: "string" }, watch: { type: "string" }, log: { type: "string" } },
     })
+    if (positionals[0] === "app") {
+      if (positionals.length > 2 || (positionals.length === 2) !== !!values.workspace) throw new RunError("usage: loom-code app [<bundle.yaml> --workspace <git worktree>] [--loom <loom checkout>]")
+      return await runApp({ bundle: positionals[1], workspace: values.workspace, loom: values.loom })
+    }
+    if (positionals[0] === "view") {
+      if (positionals.length !== 2) throw new RunError("usage: loom-code view <run-dir>")
+      return await viewRun(positionals[1]!)
+    }
     if (positionals[0] !== "run" || positionals.length !== 1) throw new RunError("usage: loom-code run --ir <ir.json> --task <text> --workspace <git worktree> --run-dir <dir> [--session <id>] [--watch [port]] [--log <file>]")
     for (const need of ["ir", "task", "workspace", "run-dir"] as const) if (!values[need]) throw new RunError(`missing --${need}`)
     session = values.session ?? null

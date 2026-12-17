@@ -4,11 +4,22 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
-    "noUncheckedIndexedAccess": true,
+    // false: the fork's own sources (client/solid/data.ts) are read through `paths` and are written without it
+    "noUncheckedIndexedAccess": false,
     "resolveJsonModule": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["bun"]
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js",
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "types": ["bun"],
+    "paths": {
+      "@opencode/plugin/gui": ["../opencode/packages/plugin/src/gui/index.ts"],
+      "@opencode/plugin/gui/main": ["../opencode/packages/plugin/src/gui/main.ts"],
+      "@opencode/plugin/gui/vite": ["../opencode/packages/plugin/src/gui/vite.ts"],
+      "solid-js": ["../opencode/packages/plugin/node_modules/solid-js"],
+      "solid-js/*": ["../opencode/packages/plugin/node_modules/solid-js/*"]
+    }
   },
-  "include": ["src", "test"]
+  "include": ["src", "test", "gui", "script"]
 }

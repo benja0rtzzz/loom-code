@@ -202,6 +202,9 @@ test("the watch server binds 127.0.0.1 only", async () => {
     const authed = { headers: { authorization: `Basic ${Buffer.from(`opencode:${w.password}`).toString("base64")}` } }
     expect(await (await fetch(w.url, authed)).text()).toBe("ok")
     expect((await fetch(w.url, { headers: { authorization: "Basic bm9wZTpub3Bl" } })).status).toBe(401)
+    // a window's CORS preflight carries no credentials: it is answered (2xx), nothing else is without them
+    expect((await fetch(w.url, { method: "OPTIONS" })).status).toBe(204)
+    expect((await fetch(w.url)).status).toBe(401)
     const external = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal)
     if (external) await expect(fetch(`http://${external.address}:${port}`, authed)).rejects.toThrow()
   } finally {

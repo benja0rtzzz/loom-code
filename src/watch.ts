@@ -29,6 +29,9 @@ export function serveWatch(handler: (request: Request) => Promise<Response>, por
     port,
     idleTimeout: 0, // the event stream is long-lived
     fetch: (request) => {
+      // A browser's CORS preflight carries no credentials and must get a 2xx, or the app's window never reaches the
+      // server (the desktop adds the CORS headers itself). It reveals nothing and runs nothing.
+      if (request.method === "OPTIONS") return new Response(null, { status: 204 })
       const given = Buffer.from(request.headers.get("authorization") ?? "")
       if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
         return new Response("unauthorized", { status: 401, headers: { "www-authenticate": 'Basic realm="loom-code"' } })
@@ -86,6 +89,10 @@ export class EventLog {
   record(r: OutboxRecord): void {
     const phase = r.key.endsWith(":before") ? "verdict" : r.key.endsWith(":after") ? "outcome" : r.key.endsWith(":ttl") ? "ttl" : "audit"
     this.write({ type: phase, key: r.key, tool: r.tool, agent: r.agent, verdict: r.verdict, outcome: r.outcome, input: phase === "verdict" ? r.input : undefined })
+  }
+  /** A line of the run's own, outside OpenCode's events. */
+  note(line: Record<string, unknown>): void {
+    this.write(line)
   }
   event(e: Ev): void {
     const d = e.data ?? {}
